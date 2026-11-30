@@ -578,6 +578,7 @@ td.editing{padding:2px 4px!important}
   <div class="header-right">
     <div id="auth-controls"></div>
     <button id="include-archived-btn" onclick="toggleIncludeArchived()" style="height:28px;padding:0 10px;font-size:11px;font-weight:600;border-radius:var(--radius);border:1px solid var(--border2);background:var(--bg2);color:var(--text3);cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:5px">📦 Include Archived</button>
+    <button id="xv-btn" onclick="exportCurrentView()" style="height:28px;padding:0 10px;font-size:11px;font-weight:600;border-radius:var(--radius);border:1px solid var(--border2);background:var(--bg2);color:var(--green);cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:5px" title="Download exactly what you are looking at, with every filter applied">⬇ Export this view</button>
     <button onclick="openExcelExport()" style="height:28px;padding:0 10px;font-size:11px;font-weight:600;border-radius:var(--radius);border:1px solid var(--border2);background:var(--bg2);color:var(--green);cursor:pointer;white-space:nowrap;display:flex;align-items:center;gap:5px" title="Download dashboard data as a formatted Excel workbook">📊 Excel</button>
     <button onclick="openDefinitions()" style="height:28px;padding:0 10px;font-size:11px;font-weight:600;border-radius:var(--radius);border:1px solid var(--border2);background:var(--bg2);color:var(--accent);cursor:pointer;white-space:nowrap" title="How every number on this dashboard is calculated">ⓘ Definitions</button>
     <button class="btn theme-btn" id="theme-btn" title="Toggle theme">🌙</button>
@@ -13323,6 +13324,472 @@ async function runExcelExport() {
     if (btn) { btn.disabled = false; btn.textContent = '\u2b07 Download .xlsx'; }
   }
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// EXPORT THIS VIEW
+// One click, no modal: downloads exactly what is on screen. It reads the
+// tables in the active tab AFTER every filter has run, so any filter,
+// toggle, metric or grain (including ones added later) is honoured without
+// per-tab code. Chart-only views export the numbers behind the chart.
+//
+// Null discipline: 🚫 (not yet started) and "—" cells become EMPTY cells,
+// never 0, so AVERAGE() in Excel matches the dashboard. PTO / Leave flags
+// are written as text, which SUM/AVERAGE skip.
+// Reuses xlLoadExcelJS / xlAddSheet / XL_FMT from the Excel export above.
+// ═══════════════════════════════════════════════════════════════════
+
+var XV_NO_EXPORT_TABS = { orgchart: 1, calendar: 1, entry: 1 };
+var XV_FLAG_TEXT = { '\u{1F3D6}': 'PTO', '⏸': 'Leave' };
+
+function xvVisible(el) {
+  return !!(el && el.getClientRects && el.getClientRects().length);
+}
+
+function xvActiveTab() {
+  var t = document.querySelector('.tab.active');
+  var key = t ? t.getAttribute('data-tab') : '';
+  var label = t ? xvClean(t.textContent) : 'View';
+  var panel = key ? document.getElementById('tab-' + key) : null;
+  return { key: key, label: label, panel: panel };
+}
+
+// Strip emoji / variation selectors and collapse whitespace.
+function xvClean(s) {
+  return String(s == null ? '' : s)
+    .replace(/[\p{Extended_Pictographic}️‍]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Visible text of a cell, ignoring buttons and reading form controls properly.
+function xvCellText(td) {
+  var sel = td.querySelector('select');
+  if (sel && sel.selectedIndex >= 0) return sel.options[sel.selectedIndex].text;
+  var inp = td.querySelector('input');
+  if (inp) {
+    if (inp.type === 'checkbox' || inp.type === 'radio') return inp.checked ? 'Yes' : 'No';
+    return inp.value;
+  }
+  var c = td.cloneNode(true);
+  c.querySelectorAll('button, svg, canvas, script, style, [aria-hidden="true"]').forEach(function(n) { n.remove(); });
+  return c.textContent;
+}
+
+// Text -> { v, kind }. kind: int | dec1 | dec2 | money | pct | ratio | text | null
+function xvParse(raw) {
+  var s = String(raw == null ? '' : raw).replace(/\u00a0/g, ' ').replace(/\u2212/g, '-').trim();
+  for (var k in XV_FLAG_TEXT) if (s.indexOf(k) === 0 && xvClean(s) === '') return { v: XV_FLAG_TEXT[k], kind: 'text' };
+  var c = xvClean(s);
+  if (c === '' || /^(—|–|-|n\/a|na)$/i.test(c)) return { v: null, kind: null };
+  var m;
+  // Money: $1,234  ($1,234)  -$1,234  $12.5k  $1.2M
+  if ((m = c.match(/^(\()?([+-])?\$\s?([+-])?([\d,]*\.?\d+)\s?([kKmM])?(\))?$/))) {
+    var n = parseFloat(m[4].replace(/,/g, ''));
+    if (m[5]) n *= /k/i.test(m[5]) ? 1e3 : 1e6;
+    if (m[1] || m[2] === '-' || m[3] === '-') n = -n;
+    return { v: Math.round(n * 100) / 100, kind: 'money' };
+  }
+  if ((m = c.match(/^([+-]?[\d,]*\.?\d+)\s?%$/))) return { v: parseFloat(m[1].replace(/,/g, '')) / 100, kind: 'pct' };
+  if ((m = c.match(/^([\d,]*\.?\d+)\s?:\s?1$/))) return { v: parseFloat(m[1].replace(/,/g, '')), kind: 'ratio' };
+  if (/^[+-]?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(c)) {
+    var num = parseFloat(c.replace(/,/g, ''));
+    var dec = (c.split('.')[1] || '').length;
+    return { v: num, kind: dec === 0 ? 'int' : dec === 1 ? 'dec1' : 'dec2' };
+  }
+  return { v: c, kind: 'text' };
+}
+
+// Expand a header grid (handles colspan / multi-row thead).
+function xvHeaders(table) {
+  var hrows = [];
+  var thead = table.tHead;
+  if (thead) hrows = Array.prototype.slice.call(thead.rows).filter(xvVisible);
+  if (!hrows.length && table.rows.length) {
+    var r0 = table.rows[0];
+    var allTh = Array.prototype.every.call(r0.cells, function(c) { return c.tagName === 'TH'; });
+    if (allTh) hrows = [r0];
+  }
+  var grid = hrows.map(function(tr) {
+    var out = [];
+    Array.prototype.forEach.call(tr.cells, function(c) {
+      if (!xvVisible(c) && c.style.display === 'none') return;
+      var span = Math.max(1, c.colSpan || 1);
+      var txt = xvClean(xvCellText(c)).replace(/[\u25B2\u25BC\u25B4\u25BE\u21C5\u2195]/g, '').trim();
+      for (var i = 0; i < span; i++) out.push(txt);
+    });
+    return out;
+  });
+  var width = grid.reduce(function(w, r) { return Math.max(w, r.length); }, 0);
+  var heads = [];
+  for (var i = 0; i < width; i++) {
+    var parts = [];
+    grid.forEach(function(r) { var p = r[i]; if (p && parts.indexOf(p) < 0) parts.push(p); });
+    heads.push(parts.join(' · '));
+  }
+  return { heads: heads, headerRows: hrows };
+}
+
+// Read one rendered table into a sheet spec, or null if it holds nothing.
+function xvTableSpec(table, title) {
+  var hx = xvHeaders(table);
+  var heads = hx.heads;
+  var skip = hx.headerRows;
+  var body = [];
+  Array.prototype.forEach.call(table.rows, function(tr) {
+    if (skip.indexOf(tr) >= 0 || !xvVisible(tr)) return;
+    if (tr.parentNode && tr.parentNode.tagName === 'THEAD') return;
+    var row = [];
+    Array.prototype.forEach.call(tr.cells, function(c) {
+      if (c.style.display === 'none') return;
+      var span = Math.max(1, c.colSpan || 1);
+      var p = xvParse(xvCellText(c));
+      row.push(p);
+      for (var i = 1; i < span; i++) row.push({ v: null, kind: null });
+    });
+    if (row.some(function(p) { return p.v !== null; })) body.push(row);
+  });
+  if (!body.length) return null;
+
+  var nc = Math.max(heads.length, body.reduce(function(w, r) { return Math.max(w, r.length); }, 0));
+  // Keep only columns with a header or at least one value (drops edit-pencil columns).
+  var keep = [];
+  for (var i = 0; i < nc; i++) {
+    var has = body.some(function(r) { return r[i] && r[i].v !== null; });
+    if (has) keep.push(i);
+  }
+  if (!keep.length) return null;
+
+  var EXCL = /avg|average|ratio|rate|%|rank|^#$|since|tenure|year|hire|week$|wk$|conv|per /i;
+  var firstHead = (heads[keep[0]] || '').toLowerCase();
+  var peopleTable = /recruiter|manager|name|team|mgr/.test(firstHead);
+  var hasTotalRow = body.some(function(r) { return r[0] && typeof r[0].v === 'string' && /^(team )?total/i.test(r[0].v); });
+
+  var cols = keep.map(function(i, ki) {
+    var counts = {};
+    body.forEach(function(r) { var p = r[i]; if (p && p.kind) counts[p.kind] = (counts[p.kind] || 0) + 1; });
+    var numKinds = ['money', 'pct', 'ratio', 'dec2', 'dec1', 'int'].filter(function(k) { return counts[k]; });
+    var z = XL_FMT.text, kind = 'text';
+    if (numKinds.length) {
+      // Strongest format present wins (money > pct > ratio > decimals > int).
+      kind = numKinds[0];
+      z = { money: XL_FMT.money, pct: XL_FMT.pct, ratio: XL_FMT.ratio, dec2: '0.00', dec1: XL_FMT.dec1, int: XL_FMT.int }[kind];
+      if (kind === 'int' && counts.dec1) { kind = 'dec1'; z = XL_FMT.dec1; }
+    }
+    var h = heads[i] || ('Column ' + (ki + 1));
+    var summable = ki > 0 && peopleTable && !hasTotalRow && (kind === 'int' || kind === 'money') && !EXCL.test(h);
+    return { h: h, z: numKinds.length ? z : null, total: summable ? 'sum' : null, min: ki === 0 ? 18 : 7, max: 40 };
+  });
+
+  var rows = body.map(function(r) {
+    return keep.map(function(i) { var p = r[i]; return p ? p.v : null; });
+  });
+  var bandCol = null;
+  cols.forEach(function(c, ci) { if (bandCol == null && /^(mgr|manager)$/i.test(c.h)) bandCol = ci; });
+  return { name: title, title: title, cols: cols, rows: rows, bandCol: bandCol, freezeCols: 1 };
+}
+
+// Numbers behind a Chart.js chart: one row per label, one column per series.
+function xvChartSpec(canvas, title) {
+  if (typeof Chart === 'undefined' || !Chart.getChart) return null;
+  var ch = Chart.getChart(canvas);
+  if (!ch || !ch.data) return null;
+  var labels = ch.data.labels || [];
+  var ds = (ch.data.datasets || []).filter(function(d, i) { return ch.isDatasetVisible ? ch.isDatasetVisible(i) : true; });
+  if (!ds.length) return null;
+  var rows = [];
+  var n = labels.length || ds.reduce(function(w, d) { return Math.max(w, (d.data || []).length); }, 0);
+  for (var i = 0; i < n; i++) {
+    var row = [labels.length ? xvClean(Array.isArray(labels[i]) ? labels[i].join(' ') : labels[i]) : (i + 1)];
+    ds.forEach(function(d) {
+      var v = (d.data || [])[i];
+      if (v && typeof v === 'object') v = v.y != null ? v.y : null;
+      row.push(typeof v === 'number' && isFinite(v) ? v : null);
+    });
+    rows.push(row);
+  }
+  var allInt = rows.every(function(r) { return r.slice(1).every(function(v) { return v == null || Math.round(v) === v; }); });
+  var cols = [{ h: 'Label', min: 12 }].concat(ds.map(function(d, i) {
+    return { h: xvClean(d.label) || (ds.length === 1 ? title.replace(/ by manager.*$/i, '') : 'Series ' + (i + 1)), z: allInt ? XL_FMT.int : '#,##0.0', min: 8, max: 30 };
+  }));
+  return { name: title, title: title + ' (chart data)', cols: cols, rows: rows, bandCol: null, freezeCols: 1 };
+}
+
+function xvCardTitle(el, fallback) {
+  var card = el.closest('.card');
+  var t = card ? card.querySelector('.card-title') : null;
+  var s = t ? xvClean(t.textContent) : '';
+  return s || fallback;
+}
+
+// Plain-English list of every filter on screen.
+function xvFilterLine(panel) {
+  var bits = [];
+  try {
+    var wr = getWeekRange();
+    bits.push('Weeks: ' + wkLabels[wr[0]] + ' – ' + wkLabels[wr[1]]);
+  } catch (e) {}
+  if (panel) {
+    panel.querySelectorAll('select').forEach(function(s) {
+      if (!xvVisible(s) || s.closest('table') || s.selectedIndex < 0) return;
+      var txt = xvClean(s.options[s.selectedIndex].text);
+      if (/^\d{4}$/.test(txt)) txt = 'vs ' + txt;
+      else if (/^\d+$/.test(txt)) txt = (/wk|week/i.test(s.id) ? 'Thru Wk ' : '') + txt;
+      if (txt) bits.push(txt);
+    });
+    panel.querySelectorAll('input[type="search"], input[type="text"]').forEach(function(inp) {
+      if (!xvVisible(inp) || inp.closest('table') || !inp.value.trim()) return;
+      bits.push('Search: "' + inp.value.trim() + '"');
+    });
+    panel.querySelectorAll('button').forEach(function(b) {
+      if (!xvVisible(b) || b.closest('table')) return;
+      var txt = xvClean(b.textContent);
+      if (/\bON\b/.test(txt)) bits.push(txt);
+    });
+  }
+  bits.push(typeof includeArchived !== 'undefined' && includeArchived ? 'Archived: included' : 'Archived: excluded');
+  var d = new Date();
+  bits.push('Exported ' + d.toLocaleDateString('en-US') + ' ' + d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }));
+  return bits.join(' · ');
+}
+
+// ── Card layouts (not tables) ──────────────────────────────────────
+function xvRankNum(t, i) {
+  var m = String(t || '').match(/\d+/);
+  return m ? +m[0] : i + 1; // medal emoji rows fall back to position
+}
+function xvCardSpecs(panel) {
+  var specs = [];
+  // Leaderboard cards: one sheet each.
+  panel.querySelectorAll('.lb-card').forEach(function(card) {
+    if (!xvVisible(card)) return;
+    var tEl = card.querySelector('.lb-card-title');
+    var metric = xvClean(tEl ? tEl.textContent : '') || 'Leaderboard';
+    var rows = [], money = false;
+    card.querySelectorAll('.lb-row').forEach(function(r, i) {
+      if (!xvVisible(r)) return;
+      var nm = r.querySelector('.lb-name'), mg = r.querySelector('.lb-mgr-tag'), vl = r.querySelector('.lb-val'), rk = r.querySelector('.lb-rank');
+      var p = xvParse(vl ? vl.textContent : '');
+      if (p.kind === 'money') money = true;
+      rows.push([xvRankNum(rk && rk.textContent, i), xvClean(nm && nm.textContent), xvClean(mg && mg.textContent), p.v]);
+    });
+    if (!rows.length) return;
+    var allInt = rows.every(function(r) { return typeof r[3] !== 'number' || Math.round(r[3]) === r[3]; });
+    specs.push({ name: metric, title: 'Leaderboard · ' + metric, bandCol: 2, freezeCols: 2, rows: rows,
+      cols: [{ h: 'Rank', w: 7, z: XL_FMT.int }, { h: 'Recruiter', min: 20 }, { h: 'Manager', w: 12 },
+             { h: metric, w: 14, z: money ? XL_FMT.money : allInt ? XL_FMT.int : XL_FMT.dec1 }] });
+  });
+
+  // Manager Rollup scorecards: a summary sheet plus a recruiter sheet.
+  var scs = Array.prototype.filter.call(panel.querySelectorAll('.mgr-scorecard'), xvVisible);
+  if (scs.length) {
+    var statHeads = [], recs = [], sumRows = [], unit = '';
+    scs.forEach(function(sc) {
+      var mgr = xvClean((sc.querySelector('.mgr-scorecard-name') || {}).textContent);
+      var hdr = sc.querySelector('.mgr-scorecard-hdr');
+      var htxt = hdr ? xvClean(hdr.textContent) : '';
+      var meta = xvClean((sc.querySelector('.mgr-scorecard-meta') || {}).textContent);
+      var mR = meta.match(/(\d+)\s+recruiters?/i), mW = meta.match(/(\d+)\s+rec-wks/i), mS = meta.match(/([\d.]+):1/);
+      var mT = htxt.match(/(\d+)\s*\/\s*(\d+)\s+on track/i);
+      var topBox = hdr && hdr.lastElementChild, mTop = null;
+      if (topBox && /top performer/i.test(topBox.textContent) && topBox.children.length >= 3) {
+        var tv = xvClean(topBox.children[2].textContent).match(/[\d,.]+/);
+        mTop = [null, xvClean(topBox.children[1].textContent), tv ? tv[0] : null];
+      }
+      var stats = {};
+      sc.querySelectorAll('.mgr-stat').forEach(function(st) {
+        var lbl = xvClean((st.querySelector('.mgr-stat-lbl') || {}).textContent);
+        if (!lbl) return;
+        if (statHeads.indexOf(lbl) < 0) statHeads.push(lbl);
+        stats[lbl] = xvParse((st.querySelector('.mgr-stat-val') || {}).textContent);
+      });
+      sumRows.push({ mgr: mgr, rc: mR ? +mR[1] : null, rw: mW ? +mW[1] : null, ot: mT ? +mT[1] : null,
+        s2s: mS ? +mS[1] : null, top: mTop ? mTop[1] : '', topV: mTop && mTop[2] ? parseFloat(mTop[2].replace(/,/g, '')) : null, stats: stats });
+      sc.querySelectorAll('.mgr-recruiter-row').forEach(function(r) {
+        if (!xvVisible(r)) return;
+        var nm = xvClean((r.querySelector('.pf-name-link') || r.firstElementChild || {}).textContent);
+        var last = r.lastElementChild ? xvClean(r.lastElementChild.textContent) : '';
+        var mv = last.match(/^([\-\d.,$]+)\s*(.*)$/);
+        if (mv && !unit) unit = mv[2];
+        recs.push([mgr, nm, mv ? xvParse(mv[1]).v : last]);
+      });
+    });
+    var cols = [{ h: 'Manager', w: 12 }, { h: 'Recruiters', w: 11, z: XL_FMT.int, total: 'sum' },
+      { h: 'Rec-wks', w: 9, z: XL_FMT.int, total: 'sum' }, { h: 'On track', w: 9, z: XL_FMT.int, total: 'sum' }];
+    statHeads.forEach(function(h) {
+      var kinds = sumRows.map(function(r) { return r.stats[h] && r.stats[h].kind; });
+      var k = kinds.indexOf('money') >= 0 ? 'money' : (kinds.indexOf('dec1') >= 0 || kinds.indexOf('dec2') >= 0) ? 'dec' : 'int';
+      var avgLike = /avg|average|per /i.test(h);
+      cols.push({ h: h, w: 12, z: k === 'money' ? XL_FMT.money : k === 'dec' ? XL_FMT.dec1 : XL_FMT.int, total: (avgLike || k === 'dec') ? null : 'sum' });
+    });
+    cols.push({ h: 'Sub to start', w: 11, z: XL_FMT.ratio }, { h: 'Top performer', w: 16 }, { h: 'Top performer value', w: 12, z: XL_FMT.int });
+    specs.push({ name: 'Manager scorecards', title: 'Manager scorecards', bandCol: 0, freezeCols: 1, cols: cols,
+      rows: sumRows.map(function(r) {
+        return [r.mgr, r.rc, r.rw, r.ot].concat(statHeads.map(function(h) { return r.stats[h] ? r.stats[h].v : null; })).concat([r.s2s, r.top, r.topV]);
+      }) });
+    if (recs.length) {
+      unit = unit || 'Value';
+      specs.push({ name: 'Recruiters by manager', title: 'Recruiters by manager · ' + unit, bandCol: 0, freezeCols: 2,
+        cols: [{ h: 'Manager', w: 12 }, { h: 'Recruiter', min: 20 }, { h: unit, w: 12, z: XL_FMT.int, total: 'sum' }], rows: recs });
+    }
+  }
+
+  // Trends > Team Health: a label/value grid per manager.
+  var th = panel.querySelector('#ti-health');
+  if (th && xvVisible(th)) {
+    var heads = [], trows = [];
+    function addHead(h) { if (heads.indexOf(h) < 0) heads.push(h); }
+    Array.prototype.forEach.call(th.querySelectorAll(':scope > div > div'), function(card) {
+      if (!xvVisible(card)) return;
+      var name = xvClean((card.querySelector('span') || {}).textContent);
+      if (!name) return;
+      var vals = {};
+      var grid = card.querySelector('div[style*="grid-template-columns:1fr 1fr"]');
+      if (grid) {
+        var kids = grid.children;
+        for (var i = 0; i + 1 < kids.length; i += 2) {
+          var lbl = xvClean(kids[i].textContent), raw = xvClean(kids[i + 1].textContent).replace(/\s*[\u2014\u2013\u2191\u2193\u25B2\u25BC].*$/, '');
+          var fr = raw.match(/^(\d+)\s*\/\s*(\d+)$/);
+          vals[lbl] = fr ? +fr[1] : xvParse(raw).v;
+          addHead(lbl);
+        }
+      }
+      card.querySelectorAll('div[style*="border-radius:6px"]').forEach(function(chip) {
+        var m = xvClean(chip.textContent).match(/^([\d.,]+)\s+([A-Za-z ]+)$/);
+        if (!m) return;
+        var lbl = m[2].charAt(0).toUpperCase() + m[2].slice(1) + ' per recruiter';
+        vals[lbl] = parseFloat(m[1].replace(/,/g, ''));
+        addHead(lbl);
+      });
+      var s2s = xvClean(card.textContent).match(/Sub\s*\S\s*start\s*([\d.]+)%/);
+      if (s2s) { vals['Sub to start %'] = +s2s[1] / 100; addHead('Sub to start %'); }
+      trows.push({ name: name, vals: vals });
+    });
+    if (trows.length) {
+      specs.push({ name: 'Team health', title: 'Team health', bandCol: 0, freezeCols: 1,
+        cols: [{ h: 'Manager', w: 12 }].concat(heads.map(function(h) {
+          var pct = /%$/.test(h), per = /per recruiter/i.test(h);
+          return { h: h, w: 13, z: pct ? '0.0%' : per ? XL_FMT.dec1 : XL_FMT.int, total: (pct || per) ? null : 'sum' };
+        })),
+        rows: trows.map(function(r) { return [r.name].concat(heads.map(function(h) { return r.vals[h] == null ? null : r.vals[h]; })); }) });
+    }
+  }
+  return specs;
+}
+
+// Small-multiple charts (one tiny chart per manager under one card) merge
+// into a single sheet with one column per manager.
+function xvMergeSmallMultiples(chartSpecs) {
+  var out = [], byTitle = {};
+  chartSpecs.forEach(function(s) {
+    if (s._smName && s.cols.length === 2) {
+      var g = byTitle[s.title];
+      if (!g) {
+        g = byTitle[s.title] = { name: s.name, title: s.title, bandCol: null, freezeCols: 1,
+          cols: [s.cols[0]], rows: s.rows.map(function(r) { return [r[0]]; }) };
+        out.push(g);
+      }
+      g.cols.push({ h: s._smName, z: s.cols[1].z, min: 8, max: 20 });
+      g.rows.forEach(function(r, i) { r.push(s.rows[i] ? s.rows[i][1] : null); });
+    } else out.push(s);
+  });
+  return out;
+}
+
+function xvCollectSpecs(panel) {
+  var specs = xvCardSpecs(panel);
+  var tables = [];
+  panel.querySelectorAll('table').forEach(function(tb) {
+    if (!xvVisible(tb)) return;
+    if (tb.parentNode && tb.parentNode.closest && tb.parentNode.closest('table')) return; // nested
+    var spec = xvTableSpec(tb, xvCardTitle(tb, 'Table'));
+    if (spec) tables.push(spec);
+  });
+  specs = specs.concat(tables);
+  // Charts add their numbers only when no table on screen already carries them.
+  if (!tables.length) {
+    var charts = [];
+    panel.querySelectorAll('canvas').forEach(function(cv) {
+      if (!xvVisible(cv)) return;
+      var spec = xvChartSpec(cv, xvCardTitle(cv, 'Chart'));
+      if (!spec) return;
+      var tile = cv.parentElement && cv.parentElement.parentElement;
+      if (tile && !tile.classList.contains('card') && tile.querySelectorAll('canvas').length === 1) {
+        var nm = xvClean(tile.textContent);
+        if (nm && nm.length <= 30) spec._smName = nm;
+      }
+      charts.push(spec);
+    });
+    specs = specs.concat(xvMergeSmallMultiples(charts));
+  }
+  var used = {};
+  specs.forEach(function(s) {
+    var base = xlSafeSheetName(s.name).slice(0, 28), nm = base, k = 2;
+    while (used[nm.toLowerCase()]) nm = base + ' ' + (k++);
+    used[nm.toLowerCase()] = 1;
+    s.name = nm;
+  });
+  return specs;
+}
+
+function xvFlash(btn, msg, ms) {
+  if (!btn) return;
+  btn.textContent = msg;
+  clearTimeout(btn._xvT);
+  btn._xvT = setTimeout(function() { btn.textContent = '⬇ Export this view'; btn.disabled = false; }, ms || 2500);
+}
+
+async function exportCurrentView() {
+  var btn = document.getElementById('xv-btn');
+  var tab = xvActiveTab();
+  if (!tab.panel || XV_NO_EXPORT_TABS[tab.key]) { xvFlash(btn, 'Nothing to export here'); return; }
+  var specs = xvCollectSpecs(tab.panel);
+  if (!specs.length) { xvFlash(btn, 'No table on this view'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Building…'; }
+  try {
+    var ExcelJSLib = await xlLoadExcelJS();
+    var wb = new ExcelJSLib.Workbook();
+    wb.creator = 'STEM Recruiter Dashboard';
+    wb.created = new Date();
+    var sub = tab.label + ' · ' + xvFilterLine(tab.panel);
+    specs.forEach(function(s) { s.subtitle = sub; xlAddSheet(wb, s); });
+    var buf = await wb.xlsx.writeBuffer();
+    var blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    var d = new Date();
+    var stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    var range = '';
+    try { var wr = getWeekRange(); range = '_' + wkLabels[wr[0]] + '-' + wkLabels[wr[1]]; } catch (e) {}
+    var fname = ('stem_' + tab.label + range + '_' + stamp).replace(/[^A-Za-z0-9_\-]+/g, '') + '.xlsx';
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function() { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    xvFlash(btn, '✓ Downloaded');
+  } catch (e) {
+    xvFlash(btn, 'Export failed', 3500);
+    console.error('[ExportView]', e);
+  }
+}
+
+// Hide the button on tabs that are not data grids.
+function xvSyncBtn() {
+  var btn = document.getElementById('xv-btn');
+  if (!btn) return;
+  var tab = xvActiveTab();
+  btn.style.display = XV_NO_EXPORT_TABS[tab.key] ? 'none' : 'flex';
+}
+window.exportCurrentView = exportCurrentView;
+(function() {
+  function wire() {
+    xvSyncBtn();
+    var anyTab = document.querySelector('.tab');
+    if (anyTab && anyTab.parentNode && typeof MutationObserver !== 'undefined') {
+      new MutationObserver(xvSyncBtn).observe(anyTab.parentNode, { attributes: true, subtree: true, attributeFilter: ['class'] });
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire); else wire();
+})();
 
 // Inline onclick handlers need these on window. Plain function declarations
 // inside the try block get promoted automatically, async ones do not.
